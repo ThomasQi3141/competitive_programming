@@ -62,12 +62,14 @@ if [[ $SAN -eq 1 && $VALGRIND -eq 1 ]]; then
   exit 1
 fi
 
+ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
 OUT="a.out"
 TMP_OUT="$(mktemp -t runcpp_out.XXXXXX)"
 TMP_ERR="$(mktemp -t runcpp_err.XXXXXX)"
+TMP_IN="$(mktemp -t runcpp_in.XXXXXX)"
 
 cleanup() {
-  rm -f "$TMP_OUT" "$TMP_ERR"
+  rm -f "$TMP_OUT" "$TMP_ERR" "$TMP_IN"
 }
 trap cleanup EXIT
 
@@ -119,7 +121,7 @@ else
   )
 fi
 
-"$COMPILER" "${CXXFLAGS[@]}" "$CPP_FILE" -o "$OUT"
+"$COMPILER" "${CXXFLAGS[@]}" -I"$ROOT_DIR" "$CPP_FILE" -o "$OUT"
 
 echo "------ RUNNING ------" >&2
 
@@ -141,9 +143,32 @@ else
   )
 fi
 
+# In plain debug mode, record stdin so a crash can be replayed under lldb
+TRACE=0
+if [[ $DEBUG -eq 1 && $SAN -eq 0 && $VALGRIND -eq 0 ]] && command -v lldb >/dev/null; then
+  TRACE=1
+fi
+
 set +e
-"${RUN_CMD[@]}" > "$TMP_OUT" 2> "$TMP_ERR"
-STATUS=$?
+if [[ $TRACE -eq 1 ]]; then
+  if [[ -t 0 ]]; then
+    # Typing input interactively: copy it to a file as it is read
+    exec {IN_FD}< <(tee "$TMP_IN")
+    TEE_PID=$!
+    "${RUN_CMD[@]}" <&"$IN_FD" > "$TMP_OUT" 2> "$TMP_ERR"
+    STATUS=$?
+    exec {IN_FD}<&-
+    kill "$TEE_PID" 2>/dev/null
+  else
+    # Input from a file or pipe: save it all first
+    cat > "$TMP_IN"
+    "${RUN_CMD[@]}" < "$TMP_IN" > "$TMP_OUT" 2> "$TMP_ERR"
+    STATUS=$?
+  fi
+else
+  "${RUN_CMD[@]}" > "$TMP_OUT" 2> "$TMP_ERR"
+  STATUS=$?
+fi
 set -e
 
 # Only show stderr section in debug mode
@@ -163,6 +188,24 @@ echo "===================================" >&2
 
 if [[ $STATUS -ne 0 ]]; then
   echo "Program exited with status $STATUS" >&2
+fi
+
+# Crashed from a signal (abort, segfault, ...): replay under lldb for a backtrace
+if [[ $TRACE -eq 1 && $STATUS -gt 128 ]]; then
+  echo "========== BACKTRACE (frames with source lines) ==========" >&2
+  BT="$(lldb --batch \
+    -O "settings set target.inherit-tcc true" \
+    -o "process launch -i $TMP_IN" \
+    -k "bt" -k "quit 1" \
+    -- "./$OUT" "${PROG_ARGS[@]}" 2>&1 < /dev/null \
+    | grep -E '^ *\*? *frame #[0-9]+: .* at [^ ]+:[0-9]+' \
+    | sed -E 's/^ *\*? *frame #([0-9]+): 0x[0-9a-f]+ [^`]*`/  #\1 /' || true)"
+  if [[ -n "$BT" ]]; then
+    echo "$BT" >&2
+  else
+    echo "(lldb could not produce a backtrace)" >&2
+  fi
+  echo "==========================================================" >&2
 fi
 
 exit "$STATUS"
